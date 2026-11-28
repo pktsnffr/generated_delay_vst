@@ -1,0 +1,7 @@
+# Local build products, fetched JUCE sources, IDE state, and exported plug-in bundles.
+/build*/
+/.vs/
+/.idea/
+*.user
+*.suo
+*.vst3/
