@@ -3,7 +3,7 @@ project(GeneratedDelay VERSION 1.0.0 LANGUAGES C CXX)
 
 # Keep the audio engine tests usable without downloading a plug-in framework.
 option(BUILD_PLUGIN "Build the JUCE VST3 plug-in" ON)
-option(BUILD_TESTING "Build the framework-independent DSP tests" ON)
+option(BUILD_TESTING "Build DSP and native VST3 smoke tests" ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -28,7 +28,7 @@ endif()
 if(BUILD_PLUGIN)
     # Windows distribution uses x64; reject accidental Win32 configurations.
     if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-        message(FATAL_ERROR "Generated Delay requires a 64-bit toolchain. On Windows configure with -A x64.")
+        message(FATAL_ERROR "Generated Delay requires a 64-bit toolchain. On Windows use the windows-release preset with an x64 MSVC Build Tools environment.")
     endif()
 
     # Pin JUCE 8.0.6 to an exact commit, or use an explicitly supplied local copy.
@@ -84,6 +84,8 @@ if(BUILD_PLUGIN)
         target_link_libraries(Vst3SmokeTests PRIVATE juce::juce_vst3_headers ${CMAKE_DL_LIBS})
         add_dependencies(Vst3SmokeTests GeneratedDelay_VST3)
         add_test(NAME Vst3Bundle COMMAND Vst3SmokeTests "$<TARGET_FILE:GeneratedDelay_VST3>")
+        add_test(NAME Vst3Editor COMMAND Vst3SmokeTests "$<TARGET_FILE:GeneratedDelay_VST3>" --editor)
         set_tests_properties(Vst3Bundle PROPERTIES TIMEOUT 30)
+        set_tests_properties(Vst3Editor PROPERTIES TIMEOUT 30)
     endif()
 endif()

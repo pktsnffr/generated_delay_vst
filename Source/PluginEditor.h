@@ -32,7 +32,7 @@ private:
     // All three strips expose the same independent voice parameters.
     struct VoiceControls
     {
-        juce::Label title, pitchLabel, noteLabel, feedbackLabel, levelLabel;
+        juce::Label title, pitchLabel, noteLabel, scaleLabel, feedbackLabel, levelLabel;
         juce::Slider pitch, feedback, level;
         juce::ComboBox scale;
         std::unique_ptr<SliderAttachment> pitchAttachment, feedbackAttachment, levelAttachment;
@@ -43,10 +43,13 @@ private:
     void configureDial (juce::Slider&, const juce::String& tooltip);
     void configureLabel (juce::Label&, const juce::String&, float fontSize = 13.0f);
     void populateChoices (juce::ComboBox&, const juce::String& parameterID);
+    void applyCMajorPreset();
+    void setParameterValue (const juce::String& parameterID, float value);
     float parameterValue (const juce::String& parameterID) const;
 
     TunedDelayAudioProcessor& processor;
     std::array<VoiceControls, 3> voices;
+    juce::TextButton cMajorButton { "C MAJOR" };
     juce::ComboBox root;
     juce::Label rootLabel, octaveLabel, detuneLabel, mixLabel;
     juce::Slider octaveDown, detune, mix;

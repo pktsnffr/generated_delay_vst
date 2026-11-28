@@ -1,0 +1,54 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "windows-release",
+      "displayName": "Windows x64 VST3 (Release)",
+      "description": "Ninja build using an externally initialized x64 MSVC Build Tools environment.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-release",
+      "architecture": { "value": "x64", "strategy": "external" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "cl.exe",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "BUILD_PLUGIN": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "dsp-release",
+      "displayName": "Portable DSP tests (Release)",
+      "description": "Framework-free tests using Ninja and the available native compiler.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/dsp-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_PLUGIN": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-release", "configurePreset": "windows-release" },
+    { "name": "dsp-release", "configurePreset": "dsp-release", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-release",
+      "configurePreset": "windows-release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    {
+      "name": "dsp-release",
+      "configurePreset": "dsp-release",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    }
+  ]
+}

@@ -8,7 +8,10 @@
 #endif
 
 #include "pluginterfaces/base/ipluginbase.h"
+#include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstmessage.h"
 
 #include <algorithm>
 #include <array>
@@ -134,6 +137,89 @@ struct Plugin
     }
 };
 
+// Keep view/controller ownership inside the live module, including exceptional exits.
+// The connection-point references are distinct COM references and must each be released.
+struct EditorProbe
+{
+    V::IEditController* controller = nullptr;
+    V::IConnectionPoint* componentConnection = nullptr;
+    V::IConnectionPoint* controllerConnection = nullptr;
+    S::IPlugView* view = nullptr;
+    bool initialized = false;
+    bool componentConnected = false;
+    bool controllerConnected = false;
+
+    ~EditorProbe()
+    {
+        if (view) view->release();
+        if (controllerConnected) controllerConnection->disconnect(componentConnection);
+        if (componentConnected) componentConnection->disconnect(controllerConnection);
+        if (controllerConnection) controllerConnection->release();
+        if (componentConnection) componentConnection->release();
+        if (initialized && controller) controller->terminate();
+        if (controller) controller->release();
+    }
+
+    // Follow the separate VST3 component/controller lifecycle used by native hosts.
+    void open(Plugin& plugin)
+    {
+        S::TUID controllerClass {};
+        check(plugin.component->getControllerClassId(controllerClass), "getControllerClassId");
+        check(plugin.factory->createInstance(controllerClass, V::IEditController_iid,
+                                              reinterpret_cast<void**>(&controller)),
+              "createInstance(IEditController)");
+        require(controller != nullptr, "Factory produced a null edit controller");
+        check(controller->initialize(nullptr), "controller initialize(nullptr)");
+        initialized = true;
+        check(plugin.component->queryInterface(V::IConnectionPoint_iid,
+                                                reinterpret_cast<void**>(&componentConnection)),
+              "component queryInterface(IConnectionPoint)");
+        check(controller->queryInterface(V::IConnectionPoint_iid,
+                                          reinterpret_cast<void**>(&controllerConnection)),
+              "controller queryInterface(IConnectionPoint)");
+        require(componentConnection && controllerConnection, "Missing component/controller connection points");
+        check(componentConnection->connect(controllerConnection), "component connect(controller)");
+        componentConnected = true;
+        check(controllerConnection->connect(componentConnection), "controller connect(component)");
+        controllerConnected = true;
+        require(controller->getParameterCount() > 0, "Connected controller has no parameters");
+
+        // JUCE constructs the actual AudioProcessorEditor and its attachments in createView.
+        // This verifies construction and native embedding support without attaching a window.
+        view = controller->createView(V::ViewType::kEditor);
+        require(view != nullptr, "createView(editor) returned null");
+        S::ViewRect bounds {};
+        check(view->getSize(&bounds), "editor getSize");
+        require(bounds.right - bounds.left == 800 && bounds.bottom - bounds.top == 600,
+                "Expected custom editor dimensions 800 x 600; received "
+                    + std::to_string(bounds.right - bounds.left) + " x "
+                    + std::to_string(bounds.bottom - bounds.top));
+       #ifdef _WIN32
+        const auto platform = S::kPlatformTypeHWND;
+       #else
+        const auto platform = S::kPlatformTypeX11EmbedWindowID;
+       #endif
+        check(view->isPlatformTypeSupported(platform), "editor isPlatformTypeSupported(native)");
+        std::cout << "Editor: custom view constructed, 800 x 600, platform=" << platform
+                  << ", parameters=" << controller->getParameterCount() << '\n';
+    }
+
+    // Check normal teardown results; the destructor still protects partially completed setup.
+    void shutdown()
+    {
+        view->release(); view = nullptr;
+        check(controllerConnection->disconnect(componentConnection), "controller disconnect(component)");
+        controllerConnected = false;
+        check(componentConnection->disconnect(controllerConnection), "component disconnect(controller)");
+        componentConnected = false;
+        controllerConnection->release(); controllerConnection = nullptr;
+        componentConnection->release(); componentConnection = nullptr;
+        check(controller->terminate(), "controller terminate");
+        initialized = false;
+        controller->release(); controller = nullptr;
+    }
+};
+
 // Record meaningful audio evidence rather than treating a successful process call as enough.
 struct ImpulseResult
 {
@@ -202,7 +288,9 @@ int main(int argc, char** argv)
 {
     try
     {
-        require(argc == 2, "Usage: Vst3SmokeTests <path-to-native-vst3-binary>");
+        require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "--editor") == 0),
+                "Usage: Vst3SmokeTests <path-to-native-vst3-binary> [--editor]");
+        const auto testEditor = argc == 3;
 
         // Enter the plug-in module before creating its exported class factory.
         Plugin plugin;
@@ -280,6 +368,14 @@ int main(int argc, char** argv)
         const auto right = impulse(*plugin.processor, 1);
         require(std::abs(left.tailEnergy - right.tailEnergy) < 1.0e-10,
                 "Left and right impulse responses differ unexpectedly");
+
+        // Optional native GUI construction is additional to the original audio smoke test.
+        if (testEditor)
+        {
+            EditorProbe editor;
+            editor.open(plugin);
+            editor.shutdown();
+        }
         // Verify orderly host shutdown before reporting any passing result.
         plugin.shutdown();
         std::cout << "PASS: factory, component, stereo buses, float processing at 48 kHz, "
@@ -290,6 +386,9 @@ int main(int argc, char** argv)
                   << "Right impulse: dry=" << right.immediate << ", tailEnergy=" << right.tailEnergy
                   << ", tailPeak=" << right.tailPeak << ", tailSamples=" << right.tailSamples
                   << ", oppositePeak=" << right.oppositePeak << '\n';
+        if (testEditor)
+            std::cout << "PASS: edit-controller creation, bidirectional connection, custom editor construction, "
+                         "800 x 600 size, native platform support, and clean editor teardown\n";
         return 0;
     }
     catch (const std::exception& error)

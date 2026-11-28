@@ -1,5 +1,7 @@
 # Local build products, fetched JUCE sources, IDE state, and exported plug-in bundles.
 /build*/
+/dist/
+/CMakeUserPresets.json
 /.vs/
 /.idea/
 *.user

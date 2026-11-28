@@ -10,21 +10,19 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: windows-latest
     steps:
-      # Build against the same Visual Studio toolchain documented for local use.
+      # Exercise the same Ninja/Build Tools entry point used by the VS Code tasks.
       - uses: actions/checkout@v4
-      - name: Configure x64
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-      - name: Build plugin and tests
-        run: cmake --build build --config Release --parallel 2
-      - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Build and test x64
+        shell: powershell
+        run: ./scripts/windows.ps1 -Action Test -Parallel 2
       # Preserve the entire VST3 bundle structure for installation into Live.
       - name: Package VST3 bundle
-        run: Compress-Archive -Path "build/GeneratedDelay_artefacts/Release/VST3/Generated Delay.vst3" -DestinationPath "Generated-Delay-Windows-x64.zip"
+        shell: powershell
+        run: ./scripts/windows.ps1 -Action Package -Parallel 2
       - uses: actions/upload-artifact@v4
         with:
           name: Generated-Delay-Windows-x64-VST3
-          path: Generated-Delay-Windows-x64.zip
+          path: dist/Generated-Delay-Windows-x64.zip
           if-no-files-found: error
