@@ -12,14 +12,20 @@
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstmessage.h"
+#include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
+#include <cctype>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace S = Steinberg;
 namespace V = Steinberg::Vst;
@@ -161,7 +167,7 @@ struct EditorProbe
     }
 
     // Follow the separate VST3 component/controller lifecycle used by native hosts.
-    void open(Plugin& plugin)
+    void open(Plugin& plugin, bool createEditor = true)
     {
         S::TUID controllerClass {};
         check(plugin.component->getControllerClassId(controllerClass), "getControllerClassId");
@@ -184,14 +190,16 @@ struct EditorProbe
         controllerConnected = true;
         require(controller->getParameterCount() > 0, "Connected controller has no parameters");
 
+        if (!createEditor) return;
+
         // JUCE constructs the actual AudioProcessorEditor and its attachments in createView.
         // This verifies construction and native embedding support without attaching a window.
         view = controller->createView(V::ViewType::kEditor);
         require(view != nullptr, "createView(editor) returned null");
         S::ViewRect bounds {};
         check(view->getSize(&bounds), "editor getSize");
-        require(bounds.right - bounds.left == 800 && bounds.bottom - bounds.top == 600,
-                "Expected custom editor dimensions 800 x 600; received "
+        require(bounds.right - bounds.left == 1100 && bounds.bottom - bounds.top == 820,
+                "Expected custom editor dimensions 1100 x 820; received "
                     + std::to_string(bounds.right - bounds.left) + " x "
                     + std::to_string(bounds.bottom - bounds.top));
        #ifdef _WIN32
@@ -200,14 +208,14 @@ struct EditorProbe
         const auto platform = S::kPlatformTypeX11EmbedWindowID;
        #endif
         check(view->isPlatformTypeSupported(platform), "editor isPlatformTypeSupported(native)");
-        std::cout << "Editor: custom view constructed, 800 x 600, platform=" << platform
+        std::cout << "Editor: custom view constructed, 1100 x 820, platform=" << platform
                   << ", parameters=" << controller->getParameterCount() << '\n';
     }
 
     // Check normal teardown results; the destructor still protects partially completed setup.
     void shutdown()
     {
-        view->release(); view = nullptr;
+        if (view) { view->release(); view = nullptr; }
         check(controllerConnection->disconnect(componentConnection), "controller disconnect(component)");
         controllerConnected = false;
         check(componentConnection->disconnect(controllerConnection), "component disconnect(controller)");
@@ -284,13 +292,329 @@ static ImpulseResult impulse(V::IAudioProcessor& processor, int excitedChannel)
     return result;
 }
 
+// These stack-owned SDK host objects expose real automation and MIDI input queues.
+// The plug-in may reference them only during process(), matching the VST3 contract.
+template <typename Interface>
+class HostInterface : public Interface
+{
+public:
+    S::uint32 PLUGIN_API addRef() override { return ++references; }
+    S::uint32 PLUGIN_API release() override { return --references; }
+protected:
+    S::tresult query(const S::TUID requested, const S::TUID own, void** result)
+    {
+        if (std::memcmp(requested, own, 16) == 0 || std::memcmp(requested, S::FUnknown_iid, 16) == 0)
+        {
+            *result = static_cast<Interface*>(this);
+            addRef();
+            return S::kResultOk;
+        }
+        *result = nullptr;
+        return S::kNoInterface;
+    }
+private:
+    S::uint32 references = 1;
+};
+
+class ParameterQueue final : public HostInterface<V::IParamValueQueue>
+{
+public:
+    V::ParamID id = 0;
+    std::vector<std::pair<S::int32, V::ParamValue>> points;
+    S::tresult PLUGIN_API queryInterface(const S::TUID iid, void** result) override
+    { return query(iid, V::IParamValueQueue_iid, result); }
+    V::ParamID PLUGIN_API getParameterId() override { return id; }
+    S::int32 PLUGIN_API getPointCount() override { return static_cast<S::int32>(points.size()); }
+    S::tresult PLUGIN_API getPoint(S::int32 index, S::int32& offset, V::ParamValue& value) override
+    {
+        if (index < 0 || index >= getPointCount()) return S::kInvalidArgument;
+        offset = points[static_cast<size_t>(index)].first;
+        value = points[static_cast<size_t>(index)].second;
+        return S::kResultOk;
+    }
+    S::tresult PLUGIN_API addPoint(S::int32 offset, V::ParamValue value, S::int32& index) override
+    {
+        index = getPointCount();
+        points.emplace_back(offset, value);
+        return S::kResultOk;
+    }
+};
+
+class ParameterChanges final : public HostInterface<V::IParameterChanges>
+{
+public:
+    std::vector<ParameterQueue> queues;
+    S::tresult PLUGIN_API queryInterface(const S::TUID iid, void** result) override
+    { return query(iid, V::IParameterChanges_iid, result); }
+    S::int32 PLUGIN_API getParameterCount() override { return static_cast<S::int32>(queues.size()); }
+    V::IParamValueQueue* PLUGIN_API getParameterData(S::int32 index) override
+    { return index >= 0 && index < getParameterCount() ? &queues[static_cast<size_t>(index)] : nullptr; }
+    V::IParamValueQueue* PLUGIN_API addParameterData(const V::ParamID& id, S::int32& index) override
+    {
+        for (size_t i = 0; i < queues.size(); ++i)
+            if (queues[i].id == id) { index = static_cast<S::int32>(i); return &queues[i]; }
+        index = getParameterCount();
+        queues.emplace_back();
+        queues.back().id = id;
+        return &queues.back();
+    }
+};
+
+class EventList final : public HostInterface<V::IEventList>
+{
+public:
+    std::vector<V::Event> events;
+    S::tresult PLUGIN_API queryInterface(const S::TUID iid, void** result) override
+    { return query(iid, V::IEventList_iid, result); }
+    S::int32 PLUGIN_API getEventCount() override { return static_cast<S::int32>(events.size()); }
+    S::tresult PLUGIN_API getEvent(S::int32 index, V::Event& event) override
+    {
+        if (index < 0 || index >= getEventCount()) return S::kInvalidArgument;
+        event = events[static_cast<size_t>(index)];
+        return S::kResultOk;
+    }
+    S::tresult PLUGIN_API addEvent(V::Event& event) override
+    { events.push_back(event); return S::kResultOk; }
+};
+
+// Look up published parameter metadata instead of depending on JUCE's hashed IDs.
+static std::string canonical(const std::string& text)
+{
+    std::string result;
+    for (const auto character : text)
+        if (std::isalnum(static_cast<unsigned char>(character)))
+            result += static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    return result;
+}
+
+static V::ParamID parameterId(V::IEditController& controller, const char* title)
+{
+    std::string available;
+    for (S::int32 index = 0; index < controller.getParameterCount(); ++index)
+    {
+        V::ParameterInfo info {};
+        check(controller.getParameterInfo(index, info), "getParameterInfo");
+        std::string name;
+        for (const auto character : info.title)
+        {
+            if (character == 0) break;
+            name += static_cast<char>(character);
+        }
+        if (canonical(name) == canonical(title)) return info.id;
+        available += name + "; ";
+    }
+    throw std::runtime_error(std::string("Missing parameter '") + title + "'; available: " + available);
+}
+
+static void addParameter(ParameterChanges& changes, V::IEditController& controller,
+                         const char* title, double plainValue)
+{
+    const auto id = parameterId(controller, title);
+    V::ParameterInfo info {};
+    bool found = false;
+    for (S::int32 i = 0; i < controller.getParameterCount(); ++i)
+    {
+        check(controller.getParameterInfo(i, info), "get parameter conversion metadata");
+        if (info.id == id) { found = true; break; }
+    }
+    require(found, std::string("Missing conversion metadata for ") + title);
+
+    // JUCE advertises normalized VST3 plain values, so plainParamToNormalized is
+    // deliberately identity. Its text conversion knows the real engineering range.
+    V::String128 text {};
+    if (info.stepCount > 0)
+    {
+        // This effect's discrete controls are zero-based choices and toggles.
+        require(plainValue >= 0 && plainValue <= info.stepCount, "Discrete test value outside parameter range");
+        check(controller.getParamStringByValue(id, plainValue / info.stepCount, text), "get discrete parameter text");
+    }
+    else
+    {
+        const auto numeric = std::to_string(plainValue);
+        for (size_t i = 0; i < numeric.size() && i + 1 < 128; ++i)
+            text[i] = static_cast<V::TChar>(numeric[i]);
+    }
+    V::ParamValue normalized = 0;
+    check(controller.getParamValueByString(id, text, normalized), "convert parameter engineering text");
+    require(normalized >= 0 && normalized <= 1, "Parameter text produced invalid normalized value");
+    S::int32 index = 0;
+    auto* queue = changes.addParameterData(id, index);
+    check(queue->addPoint(0, normalized, index), "add parameter point");
+}
+
+static V::Event noteEvent(int sample, int pitch, bool on)
+{
+    V::Event event {};
+    event.busIndex = 0;
+    event.sampleOffset = sample;
+    event.type = on ? V::Event::kNoteOnEvent : V::Event::kNoteOffEvent;
+    if (on) event.noteOn = {0, static_cast<S::int16>(pitch), 0.0f, 1.0f, 0, pitch};
+    else event.noteOff = {0, static_cast<S::int16>(pitch), 0.0f, pitch, 0.0f};
+    return event;
+}
+
+constexpr int midiImpulseSample = 12288; // Allow previous note transitions to settle before measuring tuning.
+
+// Reset transport and deliver automation through the audio processor's real input queue.
+// A low-amplitude impulse keeps the spectral checks below the feedback limiter's knee.
+static std::vector<float> renderMidi(Plugin& plugin, V::IEditController& controller,
+                                     int mode, const std::vector<V::Event>& events,
+                                     bool continuous = false)
+{
+    check(plugin.processor->setProcessing(false), "MIDI reset processing(false)");
+    plugin.processing = false;
+    check(plugin.processor->setProcessing(true), "MIDI reset processing(true)");
+    plugin.processing = true;
+    ParameterChanges changes;
+    addParameter(changes, controller, "MIDI mode", mode);
+    addParameter(changes, controller, "Root", 0);
+    addParameter(changes, controller, "Scale", 1);
+    addParameter(changes, controller, "Chord", 0);
+    addParameter(changes, controller, "Octaves down", 0);
+    addParameter(changes, controller, "Octave lock", 0);
+    addParameter(changes, controller, "Detune", 0);
+    addParameter(changes, controller, "Wet mix", 1);
+    addParameter(changes, controller, "Pink noise", 0);
+    addParameter(changes, controller, "Scale lock", 1);
+    addParameter(changes, controller, "Sync", 0);
+    addParameter(changes, controller, "Stereo", 0);
+    addParameter(changes, controller, "Pan to detune", 0);
+    addParameter(changes, controller, "Dry enabled", 0);
+    addParameter(changes, controller, "Link feedback", 0);
+    addParameter(changes, controller, "Link levels", 0);
+    for (int voice = 1; voice <= 3; ++voice)
+    {
+        const auto prefix = "Delay " + std::to_string(voice);
+        addParameter(changes, controller, (prefix + " pitch").c_str(), 0);
+        addParameter(changes, controller, (prefix + " feedback").c_str(), 0.9);
+        addParameter(changes, controller, (prefix + " level").c_str(), voice == 1 ? 1 : 0);
+        addParameter(changes, controller, (prefix + " pan").c_str(), 0);
+    }
+
+    constexpr int blockSize = 256;
+    constexpr int totalSamples = 32768;
+    std::vector<float> result(totalSamples);
+    std::array<std::array<float, blockSize>, 2> input {}, output {};
+    std::array<float*, 2> inputs {input[0].data(), input[1].data()};
+    std::array<float*, 2> outputs {output[0].data(), output[1].data()};
+    V::AudioBusBuffers inputBus, outputBus;
+    inputBus.numChannels = outputBus.numChannels = 2;
+    inputBus.channelBuffers32 = inputs.data();
+    outputBus.channelBuffers32 = outputs.data();
+    V::ProcessData data;
+    data.processMode = V::kRealtime;
+    data.symbolicSampleSize = V::kSample32;
+    data.numSamples = blockSize;
+    data.numInputs = data.numOutputs = 1;
+    data.inputs = &inputBus;
+    data.outputs = &outputBus;
+    for (int start = 0; start < totalSamples; start += blockSize)
+    {
+        for (auto& channel : input) channel.fill(0.0f);
+        if (continuous)
+            for (int sample = 0; sample < blockSize; ++sample)
+                input[0][sample] = static_cast<float>(0.08 * std::sin((start + sample) * 0.031)
+                                                   + 0.04 * std::sin((start + sample) * 0.117));
+        else if (start <= midiImpulseSample && midiImpulseSample < start + blockSize)
+            input[0][static_cast<size_t>(midiImpulseSample - start)] = 0.1f;
+        EventList blockEvents;
+        for (auto event : events)
+            if (event.sampleOffset >= start && event.sampleOffset < start + blockSize)
+            {
+                event.sampleOffset -= start;
+                check(blockEvents.addEvent(event), "add MIDI event");
+            }
+        data.inputEvents = &blockEvents;
+        data.inputParameterChanges = start == 0 ? &changes : nullptr;
+        inputBus.silenceFlags = continuous || start == midiImpulseSample ? 2 : 3;
+        outputBus.silenceFlags = 0;
+        for (auto& channel : output) channel.fill(std::nanf(""));
+        check(plugin.processor->process(data), "MIDI audio process");
+        for (int sample = 0; sample < blockSize; ++sample)
+        {
+            require(std::isfinite(output[0][sample]) && std::isfinite(output[1][sample]),
+                    "MIDI rendering produced nonfinite/unwritten audio");
+            require(std::abs(output[1][sample]) < 1.0e-9f, "MIDI processing leaked left audio to right");
+            result[static_cast<size_t>(start + sample)] = output[0][sample];
+        }
+    }
+    return result;
+}
+
+// Evaluate the recorded audio itself: a successful MIDI process call is insufficient.
+static double magnitudeAt(const std::vector<float>& signal, double frequency)
+{
+    constexpr double pi = 3.14159265358979323846;
+    const auto step = std::polar(1.0, -2.0 * pi * frequency / 48000.0);
+    std::complex<double> rotation {1.0, 0.0}, sum {};
+    for (size_t index = midiImpulseSample; index < signal.size(); ++index)
+    {
+        sum += double(signal[index]) * rotation;
+        rotation *= step;
+    }
+    return std::abs(sum);
+}
+
+static void requireResonance(const std::vector<float>& signal, double frequency, const char* description)
+{
+    const auto target = magnitudeAt(signal, frequency);
+    const auto lower = magnitudeAt(signal, frequency * 0.95);
+    const auto upper = magnitudeAt(signal, frequency * 1.05);
+    require(target > 0.001, std::string(description) + " produced no measurable tuned response");
+    require(target > lower * 1.15 && target > upper * 1.15,
+            std::string(description) + " did not resonate at " + std::to_string(frequency)
+                + " Hz (target=" + std::to_string(target) + ", below=" + std::to_string(lower)
+                + ", above=" + std::to_string(upper) + ")");
+    // A comb has strong harmonics: also prove this is the requested fundamental,
+    // rather than accepting an octave-low error whose second harmonic happens to match.
+    for (const auto divisor : {2.0, 3.0})
+        require(target > magnitudeAt(signal, frequency / divisor) * 1.5,
+                std::string(description) + " matched a harmonic instead of the requested fundamental");
+}
+
+static void testMidiControl(Plugin& plugin)
+{
+    require(plugin.component->getBusCount(V::kEvent, V::kInput) >= 1,
+            "The audio effect must advertise a MIDI input event bus");
+    check(plugin.component->activateBus(V::kEvent, V::kInput, 0, true), "activate MIDI event bus");
+    EditorProbe controller;
+    controller.open(plugin, false);
+    const std::vector<V::Event> heldA {noteEvent(0, 57, true)};
+    requireResonance(renderMidi(plugin, *controller.controller, 0, heldA), 261.625565, "MIDI Off/manual C4");
+    requireResonance(renderMidi(plugin, *controller.controller, 1, heldA), 440.0, "MIDI Root/A key");
+    requireResonance(renderMidi(plugin, *controller.controller, 2, heldA), 220.0, "MIDI All/A3");
+
+    // An event in the middle of a later block must not influence earlier samples.
+    constexpr int eventSample = 16 * 256 + 117;
+    const auto reference = renderMidi(plugin, *controller.controller, 2, {}, true);
+    const auto changed = renderMidi(plugin, *controller.controller, 2, {noteEvent(eventSample, 57, true)}, true);
+    require(std::equal(reference.begin(), reference.begin() + eventSample, changed.begin()),
+            "MIDI note affected audio before its sample offset");
+    double difference = 0.0;
+    for (size_t index = eventSample; index < reference.size(); ++index)
+        difference += std::abs(double(reference[index]) - changed[index]);
+    require(difference > 0.1, "MIDI event did not change audio after its sample offset");
+
+    // Last-held-note priority must return to the older note, then to the manual key.
+    const std::vector<V::Event> fallback {noteEvent(0, 69, true), noteEvent(1024, 57, true), noteEvent(2048, 57, false)};
+    requireResonance(renderMidi(plugin, *controller.controller, 2, fallback), 440.0, "MIDI previous-held-note fallback");
+    auto released = fallback;
+    released.push_back(noteEvent(3072, 69, false));
+    requireResonance(renderMidi(plugin, *controller.controller, 2, released), 261.625565, "MIDI final release/manual fallback");
+    controller.shutdown();
+    std::cout << "PASS: MIDI event bus, real parameter automation, Off/Root/All rendered tuning, "
+                 "sample-offset causality, held-note priority, and release fallback\n";
+}
+
 int main(int argc, char** argv)
 {
     try
     {
-        require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "--editor") == 0),
-                "Usage: Vst3SmokeTests <path-to-native-vst3-binary> [--editor]");
-        const auto testEditor = argc == 3;
+        require(argc == 2 || (argc == 3 && (std::strcmp(argv[2], "--editor") == 0
+                                                     || std::strcmp(argv[2], "--midi") == 0)),
+                "Usage: Vst3SmokeTests <path-to-native-vst3-binary> [--editor|--midi]");
+        const auto testEditor = argc == 3 && std::strcmp(argv[2], "--editor") == 0;
+        const auto testMidi = argc == 3 && std::strcmp(argv[2], "--midi") == 0;
 
         // Enter the plug-in module before creating its exported class factory.
         Plugin plugin;
@@ -376,6 +700,8 @@ int main(int argc, char** argv)
             editor.open(plugin);
             editor.shutdown();
         }
+        if (testMidi)
+            testMidiControl(plugin);
         // Verify orderly host shutdown before reporting any passing result.
         plugin.shutdown();
         std::cout << "PASS: factory, component, stereo buses, float processing at 48 kHz, "
@@ -388,7 +714,7 @@ int main(int argc, char** argv)
                   << ", oppositePeak=" << right.oppositePeak << '\n';
         if (testEditor)
             std::cout << "PASS: edit-controller creation, bidirectional connection, custom editor construction, "
-                         "800 x 600 size, native platform support, and clean editor teardown\n";
+                         "1100 x 820 size, native platform support, and clean editor teardown\n";
         return 0;
     }
     catch (const std::exception& error)

@@ -1,4 +1,4 @@
-# Configure, build, test, export, and install from VS Code or an ordinary terminal.
+# Configure, build, test, export, and install Time Schism from VS Code or a terminal.
 [CmdletBinding()]
 param(
     [ValidateSet('Configure', 'Build', 'Test', 'Package', 'Install')]
@@ -88,8 +88,8 @@ try {
     Invoke-Native $ctest @('--preset', 'windows-release')
     if ($Action -eq 'Test') { return }
 
-    $bundle = Join-Path $repository 'build\windows-release\GeneratedDelay_artefacts\Release\VST3\Generated Delay.vst3'
-    $binary = Join-Path $bundle 'Contents\x86_64-win\Generated Delay.vst3'
+    $bundle = Join-Path $repository 'build\windows-release\TimeSchism_artefacts\Release\VST3\Time Schism.vst3'
+    $binary = Join-Path $bundle 'Contents\x86_64-win\Time Schism.vst3'
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "The complete Windows x64 VST3 bundle was not produced: $binary"
     }
@@ -98,7 +98,7 @@ try {
     if ($Action -eq 'Package') {
         $distribution = Join-Path $repository 'dist'
         $null = New-Item -ItemType Directory -Path $distribution -Force
-        $archive = Join-Path $distribution 'Generated-Delay-Windows-x64.zip'
+        $archive = Join-Path $distribution 'Time-Schism-Windows-x64.zip'
         $temporaryArchive = Join-Path $distribution ([Guid]::NewGuid().ToString() + '.zip')
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         try {
@@ -122,7 +122,7 @@ try {
         $Destination = Join-Path $env:LOCALAPPDATA 'Programs\Common\VST3'
     }
     $Destination = [IO.Path]::GetFullPath($Destination)
-    $installedBundle = Join-Path $Destination 'Generated Delay.vst3'
+    $installedBundle = Join-Path $Destination 'Time Schism.vst3'
     if ($installedBundle.StartsWith($bundle, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The installation destination must be outside the build bundle.'
     }
