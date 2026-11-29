@@ -64,6 +64,27 @@ The audio engine limits requested frequencies to **0.5 Hz through 0.4 × the cur
 
 There is no tempo sync, audio-to-MIDI conversion, input pitch detection, or corrective pitch shifter. The dry path has no added processing latency and the plug-in reports zero extra latency; wet audio necessarily arrives after its delay time.
 
+## Saturate the delay stages
+
+Click **SATURATION** in the header to expand the controls; the button also shows the stage's ON/OFF status. Opening the panel does not turn saturation on: the separate **Enable** control starts **off**, preserving the unsaturated behavior for older settings. The window grows from **1100 × 820** to **1100 × 1000** while the panel is open.
+
+| Control | Range and behavior |
+| --- | --- |
+| **Enable** | Off by default; enables the nonlinear stage inside each delay. |
+| **Drive** | **0–36 dB**, default **18 dB**. Pushes the internal waveshaper harder. Reciprocal makeup restores the linear-region gain before samples enter the delay history, so the net linear feedback gain is not multiplied. |
+| **HEADROOM** | **0–24 dB**, default **12 dB**. Sets the internal stage's symmetric ceiling, from amplitude 1 to about 15.85. Internal signals may exceed 0 dBFS before output normalization. |
+| **Curve** | **Soft**, **Tape**, or **Hard clip**. Soft rounds with a tanh-shaped curve; Tape uses a different, atan-shaped rounding; Hard clip cuts at the internal ceiling. |
+| **CLIP** | Off by default. While on, overrides the selected curve with hard clipping at the HEADROOM limit and disables Curve/Knee editing without changing their values. Turning it off restores the selected Curve. |
+| **Knee** | **0–100%**, default **50%**. Chooses where the unity-slope linear region ends as a percentage of the internal ceiling. A higher value leaves less room for rounding; 100% becomes hard clipping. Knee has no effect with CLIP on or the Hard clip curve selected. |
+
+To try it, play audio or activate pink noise, set **Dry off** and **DRY / WET 100%**, open SATURATION, and enable the stage. Choose **Drive 24 dB**, **Headroom 6 dB**, **Knee 50%**, and **Soft**, with **CLIP off**. Raise feedback to hear distorted repeats accumulate, then toggle **CLIP** to compare hard clipping with one button. Turn CLIP off to return to Soft, or bypass saturation to compare with the original resonator sound.
+
+Each delay write follows **Drive × (new excitation + filtered feedback) → bounded curve → divide by Drive → delay history**. The drive and reciprocal makeup cancel in the linear region; changing Drive does not rescale audio already stored in the tail. Heavy clipping can still reduce output level and change perceived loudness.
+
+The existing feedback makeup, equal-power voice summation, and final wet peak ceiling remain in place. Internal headroom above 0 dBFS therefore does not mean the final wet output exceeds its **0 dBFS peak ceiling**. The dry path is unchanged, so incoming dry audio already above 0 dBFS is not limited by this feature.
+
+The transfer graph shows the curve relative to internal headroom; Drive changes how hard audio hits it rather than the normalized curve's outline. Drive, headroom, knee, bypass, and curve changes are smoothed. Stronger nonlinear shaping adds harmonics and can alias; this stage does **not** use oversampling.
+
 ## Route MIDI to the effect
 
 MIDI controls tuning while audio continues through the effect track. In Live, use an extra MIDI track:

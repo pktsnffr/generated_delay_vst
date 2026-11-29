@@ -7,9 +7,37 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
+
+// Track callback allocations without involving the host or changing production DSP code.
+namespace allocation_probe
+{
+bool enabled = false;
+std::size_t count = 0;
+}
+
+// Keep the replacement allocator boundary visible to optimizers and sanitizers.
+#ifdef _MSC_VER
+ #define TIME_SCHISM_TEST_NOINLINE __declspec(noinline)
+#else
+ #define TIME_SCHISM_TEST_NOINLINE __attribute__((noinline))
+#endif
+
+TIME_SCHISM_TEST_NOINLINE void* operator new(std::size_t size)
+{
+    if (allocation_probe::enabled) ++allocation_probe::count;
+    if (auto* result = std::malloc(size == 0 ? 1 : size)) return result;
+    throw std::bad_alloc();
+}
+TIME_SCHISM_TEST_NOINLINE void* operator new[](std::size_t size) { return ::operator new(size); }
+TIME_SCHISM_TEST_NOINLINE void operator delete(void* pointer) noexcept { std::free(pointer); }
+TIME_SCHISM_TEST_NOINLINE void operator delete[](void* pointer) noexcept { std::free(pointer); }
+TIME_SCHISM_TEST_NOINLINE void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+TIME_SCHISM_TEST_NOINLINE void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer); }
+#undef TIME_SCHISM_TEST_NOINLINE
 
 namespace
 {
@@ -519,6 +547,222 @@ void testBlockContinuityAndBounds()
     require(std::all_of(left.begin(), left.end(), [](float x) { return std::isfinite(x); }), "out-of-band pitch clamps safely");
     first.process(nullptr, 0, 0, p);
 }
+
+// The shared graph transfer must be bounded, odd, monotonic and nonexpansive.
+void testSaturationTransfers()
+{
+    using namespace tuned_delay;
+    require(close(saturationDriveGain(0), 1) && close(saturationDriveGain(36), 63.095734448), "drive decibel conversion");
+    require(close(saturationCeilingGain(0), 1) && close(saturationCeilingGain(24), 15.848931925), "internal ceiling conversion");
+    require(intermediateSaturation(8.0, 2, saturationCeilingGain(24), 1) == 8.0,
+            "intermediate ceiling can exceed the old fixed feedback limit of four");
+    for (int curve = 0; curve < 3; ++curve)
+        for (const auto ceilingDB : {0.0f, 12.0f, 24.0f})
+            for (const auto knee : {0.0, 0.5, 1.0})
+            {
+                const auto ceiling = saturationCeilingGain(ceilingDB);
+                auto previous = intermediateSaturation(-4.0 * ceiling, curve, ceiling, knee);
+                const auto step = ceiling * 0.002;
+                for (int sample = 1; sample <= 4000; ++sample)
+                {
+                    const auto input = -4.0 * ceiling + double(sample) * step;
+                    const auto output = intermediateSaturation(input, curve, ceiling, knee);
+                    require(std::abs(output) <= ceiling + 1.0e-12, "curve stays inside adjustable ceiling");
+                    require(output >= previous - 1.0e-12 && output - previous <= step + 1.0e-10,
+                            "curve is monotonic with slope no greater than one");
+                    require(close(output, -intermediateSaturation(-input, curve, ceiling, knee), 1.0e-10), "curve is odd");
+                    if (std::abs(input) < knee * ceiling)
+                        require(output == input, "knee preserves exact linear region");
+                    previous = output;
+                }
+                require(intermediateSaturation(0, curve, ceiling, knee) == 0, "saturation adds no DC offset");
+                require(close(intermediateSaturation(0.000001, curve, ceiling, knee), 0.000001, 1.0e-12),
+                        "saturation has unity small-signal slope");
+            }
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    require(std::isfinite(intermediateSaturation(100, 999, nan, nan)), "transfer sanitizes invalid shape values");
+}
+
+// Actual audio must acquire new harmonics while inverse-drive makeup preserves linear gain.
+void testRenderedSaturation()
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr double frequency = 375.0; // Whole cycles over the measured one-second window.
+    auto render = [&](tuned_delay::Parameters settings, float amplitude)
+    {
+        tuned_delay::Engine engine;
+        engine.prepare(sampleRate);
+        std::vector<float> audio(96000);
+        for (std::size_t n = 0; n < audio.size(); ++n)
+            audio[n] = amplitude * float(std::sin(2.0 * pi * frequency * double(n) / sampleRate));
+        process(engine, audio, settings);
+        return std::vector<float>(audio.begin() + 48000, audio.end());
+    };
+    auto p = singleVoice();
+    const auto clean = render(p, 0.1f);
+    const auto cleanFundamental = std::abs(responseAt(clean, frequency, sampleRate));
+    const auto cleanThird = std::abs(responseAt(clean, frequency * 3, sampleRate)) / cleanFundamental;
+    p.saturationEnabled = true;
+    p.saturationDrive = 36;
+    p.saturationCeiling = 0;
+    p.saturationKnee = 0.5f;
+    for (int curve = 0; curve < 3; ++curve)
+    {
+        p.saturationCurve = curve;
+        const auto distorted = render(p, 0.1f);
+        const auto third = std::abs(responseAt(distorted, frequency * 3, sampleRate))
+            / std::abs(responseAt(distorted, frequency, sampleRate));
+        require(third > 0.1 && third > cleanThird * 1000,
+                "enabled curve creates substantial third harmonic: curve " + std::to_string(curve));
+        require(std::all_of(distorted.begin(), distorted.end(), [](float x) { return std::abs(x) <= 1; }),
+                "distorted wet output retains final ceiling");
+    }
+
+    // A wide linear knee proves the drive is applied to excitation rather than loop gain.
+    p.saturationCeiling = 24;
+    p.saturationKnee = 1;
+    const auto smallClean = render(singleVoice(), 0.00001f);
+    for (int curve = 0; curve < 3; ++curve)
+    {
+        p.saturationCurve = curve;
+        const auto smallDriven = render(p, 0.00001f);
+        require(std::abs(rms(smallDriven) / rms(smallClean) - 1.0) < 0.00001,
+                "inverse drive preserves linear-region gain");
+    }
+
+    // Clip temporarily overrides the selected soft curve and knee without changing them.
+    p.saturationCeiling = 0;
+    p.saturationKnee = 0;
+    p.saturationCurve = 0;
+    p.saturationClip = true;
+    const auto clipOverride = render(p, 0.1f);
+    p.saturationClip = false;
+    p.saturationCurve = 2;
+    p.saturationKnee = 0.9f;
+    require(clipOverride == render(p, 0.1f), "Clip override exactly matches hard clipping regardless of soft curve or knee");
+    p.saturationCurve = 0;
+    require(clipOverride != render(p, 0.1f), "turning Clip off restores the selected soft curve");
+
+    // Saturation OFF makes every new control acoustically irrelevant, preserving old Sets.
+    auto bypass = p;
+    bypass.saturationEnabled = false;
+    bypass.saturationDrive = 0;
+    bypass.saturationCeiling = 0;
+    bypass.saturationKnee = 0;
+    bypass.saturationCurve = 0;
+    const auto oldPath = render(bypass, 0.2f);
+    bypass.saturationDrive = 36;
+    bypass.saturationCeiling = 24;
+    bypass.saturationKnee = 1;
+    bypass.saturationCurve = 2;
+    require(oldPath == render(bypass, 0.2f), "bypassed new parameters leave legacy output sample-identical");
+}
+
+// Extreme drive, feedback and every curve/knee stay finite across automation without allocation.
+void testSaturationAutomationAndSafety()
+{
+    tuned_delay::Engine engine;
+    engine.prepare(8000);
+    auto p = singleVoice();
+    p.syncTimes = true;
+    p.saturationEnabled = true;
+    p.noise = 1;
+    p.stereo = p.panDetune = true;
+    p.detunePercent = 5;
+    for (auto& voice : p.voices) { voice.feedback = 0.995f; voice.level = 1; }
+    std::array<float, 256> left {}, right {};
+    std::array<float*, 2> channels {{left.data(), right.data()}};
+    allocation_probe::count = 0;
+    for (int curve = 0; curve < 3; ++curve)
+        for (const auto drive : {0.0f, 36.0f})
+            for (const auto ceiling : {0.0f, 24.0f})
+                for (const auto knee : {0.0f, 1.0f})
+                    for (int block = 0; block < 30; ++block)
+                    {
+                        p.saturationCurve = curve;
+                        p.saturationDrive = drive;
+                        p.saturationCeiling = ceiling;
+                        p.saturationKnee = knee;
+                        p.saturationEnabled = block < 20;
+                        p.saturationClip = block >= 10 && block < 15;
+                        left.fill(2.0f);
+                        right.fill(-2.0f);
+                        allocation_probe::enabled = true;
+                        engine.process(channels.data(), 2, int(left.size()), p);
+                        allocation_probe::enabled = false;
+                        for (const auto* audio : channels)
+                            for (std::size_t sample = 0; sample < left.size(); ++sample)
+                                require(std::isfinite(audio[sample]) && std::abs(audio[sample]) <= 1.0f,
+                                        "automated saturation and high feedback retain final wet bound");
+                    }
+    require(allocation_probe::count == 0, "saturation and control automation allocate no audio-callback memory");
+
+    // Even the maximum driven exciter cannot affect a zero-Mix dry path.
+    engine.reset();
+    p.mix = 0;
+    p.saturationEnabled = true;
+    p.saturationClip = false;
+    p.saturationDrive = 36;
+    left.fill(3.0f); right.fill(-4.0f);
+    engine.process(channels.data(), 2, int(left.size()), p);
+    require(std::all_of(left.begin(), left.end(), [](float x) { return x == 3; })
+            && std::all_of(right.begin(), right.end(), [](float x) { return x == -4; }),
+            "driven saturation leaves exact dry samples unchanged");
+
+    // The enabled processing and curve-morph glides retain sample/block determinism.
+    tuned_delay::Engine first, second;
+    first.prepare(48000); second.prepare(48000);
+    p.mix = 1;
+    std::vector<float> a(12000, 0.0f), b = a;
+    process(first, a, p, 31);
+    process(second, b, p, 511);
+    require(a == b, "saturation rendering is block-size invariant");
+    p.saturationCurve = 1;
+    p.saturationKnee = 0.15f;
+    p.saturationCeiling = 7;
+    p.saturationDrive = 12;
+    std::fill(a.begin(), a.end(), 0.0f); b = a;
+    process(first, a, p, 127);
+    process(second, b, p, 1024);
+    require(a == b, "saturation automation and curve morph are block-size invariant");
+}
+
+// Tail histories use normalized units, so changing drive cannot pump old delayed samples.
+void testSaturationTailAutomation()
+{
+    tuned_delay::Engine reference, automated;
+    reference.prepare(8000); automated.prepare(8000);
+    auto p = singleVoice();
+    p.midiNote = 0;
+    p.octaveDown = 4; // A 1.957-second delay makes stored-history gain changes observable.
+    p.voices[0].feedback = 0.995f;
+    p.saturationEnabled = true;
+    p.saturationDrive = 36;
+    p.saturationCeiling = 24;
+    p.saturationKnee = 1;
+    p.saturationCurve = 2;
+    auto changing = p;
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        std::vector<float> baseline(32000, 0.0f), actual = baseline;
+        if (phase == 0) baseline[0] = actual[0] = 0.0001f;
+        if (phase == 1) changing.saturationDrive = 0;
+        if (phase == 2) changing.saturationEnabled = false;
+        if (phase == 3)
+        {
+            changing.saturationEnabled = true;
+            changing.saturationDrive = 36;
+        }
+        process(reference, baseline, p, 127);
+        process(automated, actual, changing, 511);
+        require(rms(baseline) > 1.0e-9, "long delayed history is present during drive automation");
+        double maximumDifference = 0;
+        for (std::size_t sample = 0; sample < actual.size(); ++sample)
+            maximumDifference = std::max(maximumDifference, std::abs(double(actual[sample]) - double(baseline[sample])));
+        require(maximumDifference < 1.0e-9,
+                "linear long tail stays invariant through drive/enable changes, phase " + std::to_string(phase));
+    }
+}
 } // namespace
 
 // Run music, actual audio, spectral, gain and lifecycle checks in every build configuration.
@@ -531,6 +775,10 @@ int main()
     testPinkExciter();
     testWetLoudnessAndStability();
     testBlockContinuityAndBounds();
-    std::cout << "PASS: music/chords/MIDI/locks, rendered tuning, dry/reset, stereo/pan/links, pink exciter, wet gain/stability, block/bounds\n";
+    testSaturationTransfers();
+    testRenderedSaturation();
+    testSaturationAutomationAndSafety();
+    testSaturationTailAutomation();
+    std::cout << "PASS: music/chords/MIDI/locks, tuning, dry/reset, stereo/pan/links, pink exciter, wet gain/stability, block/bounds, saturation/THD/automation/no-allocation\n";
     return EXIT_SUCCESS;
 }

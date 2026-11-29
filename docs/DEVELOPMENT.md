@@ -108,7 +108,9 @@ ctest --preset dsp-release
 
 On Windows, use **VST3: test** for the main workflow: its helper initializes the compiler automatically. The standalone DSP preset needs that compiler environment to be initialized already. Its generated files go into `build/dsp-release`.
 
-The DSP suite covers music theory and rendered audio behavior. Native Windows/Linux plug-in configurations register five CTest checks: `TunedDelayDSP`, `Vst3Bundle` for audio rendering, `Vst3Editor` for controller/editor construction and a **1100 × 820** native view, `Vst3Midi` for plug-in MIDI tuning, and `TimeSchismProcessor` for processor regressions.
+The DSP suite covers music theory and rendered audio behavior. Native Windows/Linux plug-in configurations register five CTest checks: `TunedDelayDSP`, `Vst3Bundle` for audio rendering, `Vst3Editor` for controller/editor construction and native view support, `Vst3Midi` for plug-in MIDI tuning, and `TimeSchismProcessor` for processor regressions. The editor starts at **1100 × 820**; opening its saturation panel expands it to **1100 × 1000**.
+
+Saturation checks cover generated harmonics, internal headroom, final wet bounds, exact dry/bypass behavior, Drive changes during long tails, allocation-free processing, saved controls, preset defaults, and the expandable GUI with its Clip toggle.
 
 Validated here: the Linux x64 Release build and all five CTest checks pass. DSP tests also pass AddressSanitizer/UndefinedBehaviorSanitizer checks. The README preview is a PNG rendered from the actual editor; its optional capture command is `build-linux/TimeSchismProcessorTests --snapshot /tmp/time-schism-editor.png` in this Linux build.
 

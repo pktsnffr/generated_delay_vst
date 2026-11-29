@@ -56,6 +56,8 @@ private:
     {
         std::atomic<float> *root, *scale, *chord, *octaveDown, *octaveMode, *detune, *mix, *noise;
         std::atomic<float> *scaleLock, *sync, *stereo, *panDetune, *dryEnabled, *linkFeedback, *linkLevel, *midiMode;
+        std::atomic<float> *saturationEnabled, *saturationDrive, *saturationCeiling, *saturationKnee, *saturationCurve;
+        std::atomic<float>* saturationClip;
     } common {};
     std::array<VoicePointers, 3> voicePointers {};
     std::array<juce::RangedAudioParameter*, 3> feedbackParameters {}, levelParameters {};

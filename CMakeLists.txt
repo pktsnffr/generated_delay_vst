@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TimeSchism VERSION 2.0.0 LANGUAGES C CXX)
+project(TimeSchism VERSION 2.1.0 LANGUAGES C CXX)
 
 # Keep the audio engine tests usable without downloading a plug-in framework.
 option(BUILD_PLUGIN "Build the JUCE VST3 plug-in" ON)

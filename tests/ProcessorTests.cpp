@@ -47,6 +47,13 @@ void allLevels(const TunedDelayAudioProcessor& processor, float expected, const 
         require(near(voice.level, expected), message);
 }
 
+void saturationDefaults(const tuned_delay::Parameters& parameters, const char* message)
+{
+    require(!parameters.saturationEnabled && !parameters.saturationClip && near(parameters.saturationDrive, 18.0f)
+            && near(parameters.saturationCeiling, 12.0f) && near(parameters.saturationKnee, 0.5f)
+            && parameters.saturationCurve == 0, message);
+}
+
 // Linked controls must work in a headless/offline host without waiting for UI timer callbacks.
 void testImmediateLinksAndUnlink()
 {
@@ -115,6 +122,12 @@ void testStateRoundTrip()
     set(source, "panDetune", 1);
     set(source, "dryEnabled", 0);
     set(source, "midiMode", 2);
+    set(source, "saturationEnabled", 1);
+    set(source, "saturationClip", 1);
+    set(source, "saturationDrive", 24);
+    set(source, "saturationCeiling", 6);
+    set(source, "saturationKnee", 0.8f);
+    set(source, "saturationCurve", 2);
     set(source, "pitch1", -1.25f);
     set(source, "pitch2", 3.5f);
     set(source, "pitch3", 8.75f);
@@ -152,6 +165,12 @@ void testStateRoundTrip()
                 "Saved linked level updates every serialized voice");
     }
     require(restored.getDisplayParameters().midiNote == -1, "Transient MIDI notes are not preset state");
+    const auto restoredParameters = restored.getDisplayParameters();
+    require(restoredParameters.saturationEnabled && restoredParameters.saturationClip
+            && near(restoredParameters.saturationDrive, 24)
+            && near(restoredParameters.saturationCeiling, 6) && near(restoredParameters.saturationKnee, 0.8f)
+            && restoredParameters.saturationCurve == 2,
+            "Restored saturation controls reach the processor's DSP-facing parameter snapshot");
 }
 
 void addLegacyValue(juce::ValueTree& state, const char* id, float value)
@@ -174,6 +193,12 @@ void testLegacyMigration()
     set(processor, "chord", 1);
     set(processor, "octaveMode", 2);
     set(processor, "midiMode", 2);
+    set(processor, "saturationEnabled", 1);
+    set(processor, "saturationClip", 1);
+    set(processor, "saturationDrive", 30);
+    set(processor, "saturationCeiling", 4);
+    set(processor, "saturationKnee", 0.9f);
+    set(processor, "saturationCurve", 2);
     juce::ValueTree legacy("GeneratedDelayState");
     addLegacyValue(legacy, "root", 2);
     addLegacyValue(legacy, "scale1", 1);
@@ -210,6 +235,7 @@ void testLegacyMigration()
             && !parameters.linkLevel && !parameters.syncTimes && parameters.chord == 0
             && parameters.octaveMode == 0 && parameters.midiMode == 0,
             "Legacy presets use defaults for new controls rather than inheriting current settings");
+    saturationDefaults(parameters, "Legacy presets leave saturation off with factory curve settings");
 
     // A second save/load follows schema two and must not apply the MIDI-to-offset conversion again.
     processor.getStateInformation(data);
@@ -217,6 +243,43 @@ void testLegacyMigration()
     roundTrip.setStateInformation(data.getData(), int(data.getSize()));
     for (const auto& voice : roundTrip.getDisplayParameters().voices)
         require(near(voice.pitchOffset, 0), "Migrated presets do not migrate twice");
+}
+
+// Earlier Time Schism presets already use schema two but contain no saturation parameters.
+void testExistingStateWithoutSaturation()
+{
+    TunedDelayAudioProcessor processor;
+    set(processor, "root", 4);
+    set(processor, "scale", 2);
+    set(processor, "noise", 0.23f);
+    set(processor, "saturationEnabled", 1);
+    set(processor, "saturationClip", 1);
+    set(processor, "saturationDrive", 36);
+    set(processor, "saturationCeiling", 24);
+    set(processor, "saturationKnee", 1);
+    set(processor, "saturationCurve", 2);
+    juce::MemoryBlock data;
+    processor.getStateInformation(data);
+    const auto xml = juce::AudioProcessor::getXmlFromBinary(data.getData(), int(data.getSize()));
+    require(xml != nullptr, "Current state can be decoded for an earlier-schema-two fixture");
+    auto oldState = juce::ValueTree::fromXml(*xml);
+    int removed = 0;
+    for (int index = oldState.getNumChildren() - 1; index >= 0; --index)
+    {
+        if (oldState.getChild(index)["id"].toString().startsWith("saturation"))
+        {
+            oldState.removeChild(index, nullptr);
+            ++removed;
+        }
+    }
+    require(removed == 6, "Earlier Time Schism fixture omits exactly the six new saturation controls");
+    const auto oldXml = oldState.createXml();
+    juce::AudioProcessor::copyXmlToBinary(*oldXml, data);
+    processor.setStateInformation(data.getData(), int(data.getSize()));
+    const auto restored = processor.getDisplayParameters();
+    saturationDefaults(restored, "Existing Time Schism presets do not inherit an active saturation effect");
+    require(restored.root == 4 && restored.scale == 2 && near(restored.noise, 0.23f),
+            "Adding saturation does not alter existing saved musical and noise controls");
 }
 
 // Feed actual JUCE MIDI buffers to cover channel priority, pedal state, and consumed input.
@@ -329,13 +392,82 @@ void testCurrentChordButton()
         require(near(voice.pitchOffset, 0), "Voicing the selected chord clears independent voice offsets");
 }
 
+// Opening the extra section changes the window, while its controls automate real DSP parameters.
+void testSaturationPanel()
+{
+    TunedDelayAudioProcessor processor;
+    set(processor, "saturationDrive", 9.5f);
+    set(processor, "saturationCeiling", 20);
+    set(processor, "saturationKnee", 0.23f);
+    set(processor, "saturationCurve", 1);
+    std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+    require(editor != nullptr && editor->getWidth() == 1100 && editor->getHeight() == 820,
+            "The saturation section starts collapsed at the original window size");
+    auto* panel = dynamic_cast<juce::TextButton*>(findComponent(*editor, "saturationPanel"));
+    require(panel != nullptr && bool(panel->onClick), "Saturation section has a working disclosure button");
+    for (const auto* id : {"saturationEnabled", "saturationClip", "saturationDrive", "saturationCeiling", "saturationKnee", "saturationCurve"})
+    {
+        const auto* control = findComponent(*editor, id);
+        require(control != nullptr && !control->isVisible(), "Collapsed saturation controls are hidden");
+    }
+    panel->onClick();
+    require(editor->getWidth() == 1100 && editor->getHeight() == 1000,
+            "Opening saturation reveals a full-height 1100 by 1000 editor");
+    for (const auto* id : {"saturationEnabled", "saturationClip", "saturationDrive", "saturationCeiling", "saturationKnee", "saturationCurve"})
+        require(findComponent(*editor, id)->isVisible(), "Opening saturation reveals every control");
+    auto parameters = processor.getDisplayParameters();
+    require(!parameters.saturationEnabled && !parameters.saturationClip && near(parameters.saturationDrive, 9.5f)
+            && near(parameters.saturationCeiling, 20) && near(parameters.saturationKnee, 0.23f)
+            && parameters.saturationCurve == 1, "Showing saturation neither enables nor resets the effect");
+
+    auto* drive = dynamic_cast<juce::Slider*>(findComponent(*editor, "saturationDrive"));
+    auto* curve = dynamic_cast<juce::ComboBox*>(findComponent(*editor, "saturationCurve"));
+    auto* enabled = dynamic_cast<juce::Button*>(findComponent(*editor, "saturationEnabled"));
+    auto* clip = dynamic_cast<juce::Button*>(findComponent(*editor, "saturationClip"));
+    require(drive != nullptr && curve != nullptr && enabled != nullptr && clip != nullptr,
+            "Saturation exposes its attached dial, curve menu, enable switch, and independent clip switch");
+    drive->setValue(12.5, juce::sendNotificationSync);
+    curve->setSelectedId(3, juce::sendNotificationSync);
+    enabled->setToggleState(true, juce::sendNotificationSync);
+    parameters = processor.getDisplayParameters();
+    require(parameters.saturationEnabled && near(parameters.saturationDrive, 12.5f)
+            && parameters.saturationCurve == 2, "Saturation GUI controls update their host parameters");
+    curve->setSelectedId(2, juce::sendNotificationSync);
+    clip->setToggleState(true, juce::sendNotificationSync);
+    parameters = processor.getDisplayParameters();
+    require(parameters.saturationClip && parameters.saturationCurve == 1,
+            "Enabling internal clipping preserves the selected Tape curve");
+    clip->setToggleState(false, juce::sendNotificationSync);
+    parameters = processor.getDisplayParameters();
+    require(!parameters.saturationClip && parameters.saturationCurve == 1,
+            "Disabling internal clipping restores the selected Tape curve");
+    clip->setToggleState(true, juce::sendNotificationSync);
+    panel->onClick();
+    require(editor->getWidth() == 1100 && editor->getHeight() == 820,
+            "Closing saturation restores the original editor height");
+    require(!drive->isVisible() && !curve->isVisible() && !enabled->isVisible() && !clip->isVisible(),
+            "Closing saturation hides its controls");
+    parameters = processor.getDisplayParameters();
+    require(parameters.saturationEnabled && parameters.saturationClip && near(parameters.saturationDrive, 12.5f)
+            && parameters.saturationCurve == 1, "Collapsing saturation preserves the active sound");
+}
+
 // An explicit development-only snapshot mode renders the real editor without changing tests.
 void writeEditorSnapshot(const juce::String& path)
 {
     TunedDelayAudioProcessor processor;
     set(processor, "stereo", 1);
+    set(processor, "saturationEnabled", 1);
+    set(processor, "saturationClip", 0);
+    set(processor, "saturationDrive", 24);
+    set(processor, "saturationCeiling", 6);
+    set(processor, "saturationKnee", 0.5f);
+    set(processor, "saturationCurve", 0);
     std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
     require(editor != nullptr, "Snapshot requires the real plug-in editor");
+    auto* panel = dynamic_cast<juce::TextButton*>(findComponent(*editor, "saturationPanel"));
+    require(panel != nullptr && bool(panel->onClick), "Snapshot can open the real saturation section");
+    panel->onClick();
     const auto image = editor->createComponentSnapshot(editor->getLocalBounds(), true);
     require(image.isValid(), "Editor snapshot contains pixels");
     juce::File destination(path);
@@ -365,9 +497,11 @@ int main(int argc, char** argv)
         testImmediateLinksAndUnlink();
         testStateRoundTrip();
         testLegacyMigration();
+        testExistingStateWithoutSaturation();
         testMidiPriorityAndModes();
         testCurrentChordButton();
-        std::cout << "PASS: immediate links/unlink, versioned and legacy state, MIDI priority/modes, current chord GUI action\n";
+        testSaturationPanel();
+        std::cout << "PASS: immediate links/unlink, versioned and legacy state, saturation compatibility/panel, MIDI priority/modes, current chord GUI action\n";
         return EXIT_SUCCESS;
     }
     catch (const std::exception& error)

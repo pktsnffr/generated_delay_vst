@@ -52,6 +52,8 @@ private:
                           const juce::String& name, const juce::String& tooltip);
     void setParameterValue (const juce::String&, float);
     void resetPitchOffsets();
+    void updateSaturationVisibility();
+    void paintSaturationTransfer (juce::Graphics&);
 
     TunedDelayAudioProcessor& processor;
     juce::Image texture;
@@ -66,6 +68,18 @@ private:
     std::unique_ptr<SliderAttachment> chordAttachment, octaveAttachment, detuneAttachment, noiseAttachment, mixAttachment;
     std::unique_ptr<ButtonAttachment> scaleLockAttachment, syncAttachment, stereoAttachment,
                                       panDetuneAttachment, linkFeedbackAttachment, linkLevelAttachment, dryAttachment;
+
+    // Expansion is editor-only; the saturation parameters remain automated and serialized normally.
+    bool saturationPanelOpen = false;
+    juce::TextButton saturationPanel;
+    juce::ToggleButton saturationEnabled, saturationClip;
+    juce::ComboBox saturationCurve;
+    juce::Slider saturationDrive, saturationCeiling, saturationKnee;
+    juce::Label saturationCurveLabel, saturationDriveLabel, saturationCeilingLabel,
+                saturationKneeLabel, saturationTransferLabel;
+    std::unique_ptr<ButtonAttachment> saturationEnabledAttachment, saturationClipAttachment;
+    std::unique_ptr<ComboAttachment> saturationCurveAttachment;
+    std::unique_ptr<SliderAttachment> saturationDriveAttachment, saturationCeilingAttachment, saturationKneeAttachment;
     juce::TooltipWindow tooltips { this, 650 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TunedDelayAudioProcessorEditor)

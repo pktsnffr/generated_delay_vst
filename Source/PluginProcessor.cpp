@@ -44,6 +44,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout TunedDelayAudioProcessor::cr
         number("level" + suffix, prefix + "level", 0, 1, 0.001f, 0.8f);
         number("pan" + suffix, prefix + "pan", -1, 1, 0.001f, 0);
     }
+    // Append new IDs so existing controls keep their original host ordering.
+    toggle("saturationEnabled", "Saturation enabled", false);
+    number("saturationDrive", "Saturation drive", 0, 36, 0.01f, 18);
+    number("saturationCeiling", "Saturation headroom", 0, 24, 0.01f, 12);
+    number("saturationKnee", "Saturation knee", 0, 1, 0.001f, 0.5f);
+    choice("saturationCurve", "Saturation curve", {"Soft", "Tape", "Hard clip"}, 0);
+    toggle("saturationClip", "Saturation clip", false);
     return layout;
 }
 
@@ -56,7 +63,8 @@ TunedDelayAudioProcessor::TunedDelayAudioProcessor()
     const auto raw = [this](const char* id) { return parameters.getRawParameterValue(id); };
     common = {raw("root"), raw("scale"), raw("chord"), raw("octaveDown"), raw("octaveMode"),
         raw("detune"), raw("mix"), raw("noise"), raw("scaleLock"), raw("sync"), raw("stereo"),
-        raw("panDetune"), raw("dryEnabled"), raw("linkFeedback"), raw("linkLevel"), raw("midiMode")};
+        raw("panDetune"), raw("dryEnabled"), raw("linkFeedback"), raw("linkLevel"), raw("midiMode"),
+        raw("saturationEnabled"), raw("saturationDrive"), raw("saturationCeiling"), raw("saturationKnee"), raw("saturationCurve"), raw("saturationClip")};
     for (size_t i = 0; i < voicePointers.size(); ++i)
     {
         const auto suffix = juce::String(static_cast<int>(i) + 1);
@@ -128,6 +136,12 @@ tuned_delay::Parameters TunedDelayAudioProcessor::readParameters() const noexcep
     p.panDetune = common.panDetune->load() >= 0.5f; p.dryEnabled = common.dryEnabled->load() >= 0.5f;
     p.linkFeedback = common.linkFeedback->load() >= 0.5f; p.linkLevel = common.linkLevel->load() >= 0.5f;
     p.midiMode = static_cast<int>(common.midiMode->load());
+    p.saturationEnabled = common.saturationEnabled->load() >= 0.5f;
+    p.saturationDrive = common.saturationDrive->load();
+    p.saturationCeiling = common.saturationCeiling->load();
+    p.saturationKnee = common.saturationKnee->load();
+    p.saturationCurve = static_cast<int>(common.saturationCurve->load());
+    p.saturationClip = common.saturationClip->load() >= 0.5f;
     for (size_t i = 0; i < voicePointers.size(); ++i)
     {
         const auto& v = voicePointers[i];

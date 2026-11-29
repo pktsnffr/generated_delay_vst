@@ -204,7 +204,7 @@ void TunedDelayAudioProcessorEditor::SchismLookAndFeel::drawComboBox (
 // Create subtle skin-like grain once, then blit it at an integer two-times pixel scale.
 void TunedDelayAudioProcessorEditor::createTexture()
 {
-    texture = juce::Image (juce::Image::RGB, 550, 410, false);
+    texture = juce::Image (juce::Image::RGB, 550, 500, false);
     juce::Image::BitmapData pixels (texture, juce::Image::BitmapData::writeOnly);
     std::uint32_t state = 0x51c715u;
     for (int y = 0; y < texture.getHeight(); ++y)
@@ -329,6 +329,47 @@ TunedDelayAudioProcessorEditor::TunedDelayAudioProcessorEditor (TunedDelayAudioP
     linkFeedbackAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "linkFeedback", linkFeedback);
     linkLevelAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "linkLevel", linkLevel);
     dryAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "dryEnabled", dryEnabled);
+
+    // Optional excitation saturation has a separate enable switch; opening its panel changes no sound.
+    addAndMakeVisible (saturationPanel);
+    saturationPanel.setComponentID ("saturationPanel");
+    saturationPanel.setName ("Show or hide saturation controls");
+    saturationPanel.setTooltip ("Open or close the saturation controls. This button does not enable or disable saturation.");
+    saturationPanel.setWantsKeyboardFocus (true);
+    saturationPanel.onClick = [this]
+    {
+        saturationPanelOpen = !saturationPanelOpen;
+        updateSaturationVisibility();
+        setSize (1100, saturationPanelOpen ? 1000 : 820);
+        timerCallback();
+        repaint();
+    };
+    configureToggle (saturationEnabled, "saturationEnabled", "Enable", "Saturate each delay's internal write signal. The final wet ceiling stays fixed.");
+    configureToggle (saturationClip, "saturationClip", "Clip", "While Enable is on, override the curve with hard clipping at Headroom. Turn off to restore the retained curve and knee settings.");
+    configureChoice (saturationCurve, "saturationCurve", "Soft uses tanh, Tape uses atan, and Hard clip has a strict internal ceiling.");
+    configureDial (saturationDrive, "saturationDrive", "Drive the internal write signal from 0 to +36 dB into the curve. Reciprocal level makeup preserves the linear gain before storing the delay history.");
+    configureDial (saturationCeiling, "saturationCeiling", "Internal headroom from 0 to +24 dBFS. Higher headroom delays saturation; it does not raise the final wet ceiling.");
+    configureDial (saturationKnee, "saturationKnee", "Knee hardness: 0% is fully soft, 100% is hard clipping. The Hard clip curve ignores this setting.");
+    configureLabel (saturationCurveLabel, "CURVE");
+    configureLabel (saturationDriveLabel, "DRIVE");
+    configureLabel (saturationCeilingLabel, "HEADROOM");
+    configureLabel (saturationKneeLabel, "KNEE");
+    configureLabel (saturationTransferLabel, "INTERNAL TRANSFER", 13.0f);
+    saturationTransferLabel.setTooltip ("Actual intermediate transfer. Axes are already-driven input and output divided by internal headroom. Drive moves audio along this curve; the final wet limiter is not shown.");
+    saturationEnabledAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "saturationEnabled", saturationEnabled);
+    saturationClipAttachment = std::make_unique<ButtonAttachment> (processor.parameters, "saturationClip", saturationClip);
+    saturationCurveAttachment = std::make_unique<ComboAttachment> (processor.parameters, "saturationCurve", saturationCurve);
+    saturationDriveAttachment = std::make_unique<SliderAttachment> (processor.parameters, "saturationDrive", saturationDrive);
+    saturationCeilingAttachment = std::make_unique<SliderAttachment> (processor.parameters, "saturationCeiling", saturationCeiling);
+    saturationKneeAttachment = std::make_unique<SliderAttachment> (processor.parameters, "saturationKnee", saturationKnee);
+    for (auto* slider : { &saturationDrive, &saturationCeiling })
+    {
+        slider->textFromValueFunction = [] (double value) { return "+" + juce::String (value, 1) + " dB"; };
+        slider->valueFromTextFunction = [] (const juce::String& text) { return text.getDoubleValue(); };
+        slider->updateText();
+    }
+    formatPercentage (saturationKnee);
+    updateSaturationVisibility();
     for (auto* slider : { &octaveDown, &detune, &noise })
         slider->updateText();
     setSize (1100, 820);
@@ -403,6 +444,16 @@ void TunedDelayAudioProcessorEditor::resetPitchOffsets()
     timerCallback();
 }
 
+// Keep panel visibility out of the audio state while retaining every attached parameter value.
+void TunedDelayAudioProcessorEditor::updateSaturationVisibility()
+{
+    for (auto* component : std::array<juce::Component*, 11> {
+             &saturationEnabled, &saturationClip, &saturationCurve, &saturationDrive, &saturationCeiling, &saturationKnee,
+             &saturationCurveLabel, &saturationDriveLabel, &saturationCeilingLabel, &saturationKneeLabel,
+             &saturationTransferLabel })
+        component->setVisible (saturationPanelOpen);
+}
+
 // Resolve live MIDI and all tuning modes with the exact same helpers used by the audio engine.
 void TunedDelayAudioProcessorEditor::timerCallback()
 {
@@ -451,13 +502,57 @@ void TunedDelayAudioProcessorEditor::timerCallback()
         }
     }
     panDetune.setEnabled (parameters.stereo);
+    const auto saturationCaption = juce::String ("SATURATION: ")
+        + (parameters.saturationEnabled ? "ON" : "OFF") + (saturationPanelOpen ? " v" : " >");
+    if (saturationPanel.getButtonText() != saturationCaption)
+        saturationPanel.setButtonText (saturationCaption);
+    saturationCurve.setEnabled (!parameters.saturationClip);
+    saturationKnee.setEnabled (!parameters.saturationClip && parameters.saturationCurve != 2);
+    const auto transferCaption = !parameters.saturationEnabled ? "INTERNAL TRANSFER / BYPASS"
+        : (parameters.saturationClip ? "INTERNAL TRANSFER / HARD CLIP" : "INTERNAL TRANSFER");
+    saturationTransferLabel.setText (transferCaption, juce::dontSendNotification);
+    if (saturationPanelOpen)
+        repaint (716, 848, 350, 124);
+}
+
+// Plot the real shared waveshaper in normalized internal units; bypass shows its actual straight path.
+void TunedDelayAudioProcessorEditor::paintSaturationTransfer (juce::Graphics& g)
+{
+    const auto parameters = processor.getDisplayParameters();
+    const juce::Rectangle<int> plot (724, 852, 332, 100);
+    g.setColour (maroon);
+    g.fillRect (plot);
+    g.setColour (light.withAlpha (0.25f));
+    for (int grid = 1; grid < 6; ++grid)
+        g.drawVerticalLine (plot.getX() + plot.getWidth() * grid / 6,
+                            static_cast<float> (plot.getY()), static_cast<float> (plot.getBottom()));
+    g.drawHorizontalLine (plot.getCentreY(), static_cast<float> (plot.getX()), static_cast<float> (plot.getRight()));
+    const auto ceiling = tuned_delay::saturationCeilingGain (parameters.saturationCeiling);
+    juce::Path response;
+    for (int point = 0; point <= 160; ++point)
+    {
+        const auto x = static_cast<double> (point) / 160.0 * 3.0 - 1.5;
+        const auto y = parameters.saturationEnabled
+            ? tuned_delay::intermediateSaturation (x * ceiling, parameters.saturationClip ? 2 : parameters.saturationCurve,
+                                                   ceiling, parameters.saturationKnee) / ceiling : x;
+        const auto px = static_cast<float> (plot.getX()) + static_cast<float> (point) / 160.0f * static_cast<float> (plot.getWidth());
+        const auto py = static_cast<float> (plot.getCentreY()) - static_cast<float> (y) / 1.6f * static_cast<float> (plot.getHeight()) * 0.5f;
+        if (point == 0) response.startNewSubPath (px, py); else response.lineTo (px, py);
+    }
+    g.setColour (parameters.saturationEnabled ? chartreuse : light);
+    g.strokePath (response, juce::PathStrokeType (2.0f));
+    g.setColour (maroon);
+    g.setFont (systemFont (10.0f));
+    g.drawText ("-1.5", 724, 954, 45, 14, juce::Justification::centredLeft);
+    g.drawText ("DRIVEN INPUT / HEADROOM", 778, 954, 224, 14, juce::Justification::centred);
+    g.drawText ("+1.5", 1010, 954, 46, 14, juce::Justification::centredRight);
 }
 
 // Fixed integer geometry keeps the system chrome crisp and prevents control overlap.
 void TunedDelayAudioProcessorEditor::paint (juce::Graphics& g)
 {
     g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
-    g.drawImage (texture, getLocalBounds().toFloat());
+    g.drawImage (texture, juce::Rectangle<float> (0.0f, 0.0f, 1100.0f, 1000.0f));
     g.setColour (maroon);
     g.fillRect (12, 12, 1076, 34);
     g.setColour (chartreuse);
@@ -474,9 +569,14 @@ void TunedDelayAudioProcessorEditor::paint (juce::Graphics& g)
         g.fillRect (x + 12, 380, 236, 30);
     }
     systemFrame (g, { 16, 636, 1068, 158 });
+    if (saturationPanelOpen)
+    {
+        systemFrame (g, { 16, 814, 1068, 160 });
+        paintSaturationTransfer (g);
+    }
     g.setColour (maroon);
     g.setFont (systemFont (12.0f));
-    g.drawText ("Drag knobs / click values to type / double-click knobs for factory defaults", 24, 800, 1052, 17,
+    g.drawText ("Drag knobs / click values to type / double-click knobs for factory defaults", 24, getHeight() - 20, 1052, 17,
                 juce::Justification::centred);
 }
 
@@ -491,6 +591,7 @@ void TunedDelayAudioProcessorEditor::resized()
     chordReset.setBounds (540, 77, 526, 43);
     midiLabel.setBounds (540, 140, 110, 28);
     midiMode.setBounds (656, 140, 172, 28);
+    saturationPanel.setBounds (860, 140, 206, 28);
     root.setExplicitFocusOrder (1);
     scale.setExplicitFocusOrder (2);
     chord.setExplicitFocusOrder (3);
@@ -544,4 +645,22 @@ void TunedDelayAudioProcessorEditor::resized()
     noise.setExplicitFocusOrder (27);
     detune.setExplicitFocusOrder (28);
     mix.setExplicitFocusOrder (29);
+    saturationPanel.setExplicitFocusOrder (30);
+    saturationEnabled.setBounds (28, 830, 180, 30);
+    saturationCurveLabel.setBounds (28, 870, 180, 22);
+    saturationCurve.setBounds (28, 902, 112, 28);
+    saturationClip.setBounds (148, 901, 80, 30);
+    saturationDriveLabel.setBounds (234, 829, 118, 22);
+    saturationCeilingLabel.setBounds (394, 829, 118, 22);
+    saturationKneeLabel.setBounds (554, 829, 118, 22);
+    saturationDrive.setBounds (238, 856, 112, 108);
+    saturationCeiling.setBounds (398, 856, 112, 108);
+    saturationKnee.setBounds (558, 856, 112, 108);
+    saturationTransferLabel.setBounds (716, 824, 350, 22);
+    saturationEnabled.setExplicitFocusOrder (31);
+    saturationCurve.setExplicitFocusOrder (32);
+    saturationClip.setExplicitFocusOrder (33);
+    saturationDrive.setExplicitFocusOrder (34);
+    saturationCeiling.setExplicitFocusOrder (35);
+    saturationKnee.setExplicitFocusOrder (36);
 }

@@ -78,6 +78,12 @@ struct Parameters
     float detunePercent = 0.0f;
     float mix = 0.5f;
     float noise = 0.0f;
+    bool saturationEnabled = false;
+    float saturationDrive = 18.0f;
+    float saturationCeiling = 12.0f;
+    float saturationKnee = 0.5f;
+    int saturationCurve = 0;
+    bool saturationClip = false;
     int midiNote = -1;
     int midiMode = 0; // 0: off, 1: key root, 2: all delay notes.
     std::array<VoiceParameters, 3> voices {};

@@ -47,11 +47,13 @@ See [the VS Code development walkthrough](docs/DEVELOPMENT.md) for your first so
 
 ## The effect
 
-![Time Schism's Windows 95 inspired interface, with stereo controls shown](docs/images/time-schism.png)
+![Time Schism's Windows 95 inspired interface, with stereo and saturation controls shown](docs/images/time-schism.png)
 
 Time Schism is a three-voice resonant delay with an angular gray, chartreuse, and maroon interface and blood-drop dials. Choose a global root, one of 17 scales, and a chord degree; the three voices follow the chord automatically. Each pitch knob offsets its chord tone by **−24 to +24 semitones**. The dynamic chord button restores those offsets to zero while keeping your selected key and chord.
 
 The large octave control ranges from **one octave up to four down**, with Free, Scale, and Octave target locks. Add **0–5% detune**, stereo pan or detune-linked spread, linked feedback/levels, a dry toggle, or MIDI root/all-delay control. A pink-noise exciter starts near inaudible and reaches a **0 dBFS source peak ceiling** at maximum, so the delays can ring without external audio. [The Live guide](docs/USING_IN_LIVE.md) covers routing, sound recipes, and each control.
+
+Open **SATURATION** for optional distortion inside the delay stages: enable it, then shape the sound with Drive, internal Headroom, Soft/Tape/Hard clip curves, and Knee. **CLIP** temporarily overrides the chosen curve with hard clipping. Saturation starts bypassed and retains the existing wet gain and output ceiling. See [the saturation recipe](docs/USING_IN_LIVE.md#saturate-the-delay-stages).
 
 This effect colors audio through tuned resonance. It does not detect or correct the input's pitch. [Control details and tuning behavior](docs/USING_IN_LIVE.md#controls-and-tuning) explain the scale and offset order.
 

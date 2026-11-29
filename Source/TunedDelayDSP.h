@@ -53,6 +53,40 @@ inline double noiseGainForAmount(float amount) noexcept
     return normalized > 0.0 ? std::pow(10.0, (-96.0 + 96.0 * normalized) / 20.0) : 0.0;
 }
 
+// Shared with the transfer graph: these gains apply only to the optional internal stage.
+inline double saturationDriveGain(float decibels) noexcept
+{
+    return std::pow(10.0, double(std::clamp(finiteOr(decibels, 18.0f), 0.0f, 36.0f)) / 20.0);
+}
+
+inline double saturationCeilingGain(float decibels) noexcept
+{
+    return std::pow(10.0, double(std::clamp(finiteOr(decibels, 12.0f), 0.0f, 24.0f)) / 20.0);
+}
+
+// Odd, monotonic write-stage curves have slope <= 1, so drive cannot increase loop gain.
+// The graph passes an already-driven input here; drive/makeup are deliberately separate.
+// These memoryless curves are not oversampled and can alias when driven hard.
+inline double intermediateSaturation(double value, int curve, double ceilingGain, double knee) noexcept
+{
+    constexpr auto halfPi = 1.57079632679489661923;
+    constexpr auto maximumCeiling = 15.848931924611134; // +24 dB internal headroom.
+    const auto ceiling = std::clamp(std::isfinite(ceilingGain) ? ceilingGain : 1.0, 1.0, maximumCeiling);
+    const auto fraction = std::clamp(std::isfinite(knee) ? knee : 0.5, 0.0, 1.0);
+    if (std::isnan(value))
+        return 0.0;
+    const auto magnitude = std::abs(value);
+    const auto start = fraction * ceiling;
+    if (curve == 2 || fraction >= 1.0)
+        return std::clamp(value, -ceiling, ceiling);
+    if (magnitude <= start)
+        return value;
+    const auto remaining = ceiling - start;
+    const auto excess = (magnitude - start) / remaining;
+    const auto shaped = curve == 1 ? std::atan(halfPi * excess) / halfPi : std::tanh(excess);
+    return std::copysign(start + remaining * shaped, value);
+}
+
 class Engine
 {
 public:
@@ -121,6 +155,11 @@ public:
         const auto noiseControl = bounded(parameters.noise, 0.0, 1.0, 0.0);
         // The positive knob range spans -96..0 dB; its zero position is exactly OFF.
         const auto targetNoiseGain = noiseGainForAmount(float(noiseControl));
+        const auto targetSaturation = parameters.saturationEnabled ? 1.0 : 0.0;
+        const auto targetDrive = saturationDriveGain(parameters.saturationDrive);
+        const auto targetCeiling = saturationCeilingGain(parameters.saturationCeiling);
+        const auto targetKnee = bounded(parameters.saturationKnee, 0.0, 1.0, 0.5);
+        const auto targetCurve = parameters.saturationClip ? 2 : std::clamp(parameters.saturationCurve, 0, 2);
 
         // Begin on the selected musical pitch; all later edits glide over 20 ms.
         // Noise always fades in from zero, including a restored nonzero noise preset.
@@ -131,6 +170,12 @@ public:
             mix_ = targetMix;
             dryGain_ = targetDry;
             normalization_ = targetNormalization;
+            saturationBlend_ = targetSaturation;
+            saturationDrive_ = targetDrive;
+            saturationCeiling_ = targetCeiling;
+            saturationKnee_ = targetKnee;
+            for (std::size_t curve = 0; curve < saturationCurves_.size(); ++curve)
+                saturationCurves_[curve] = int(curve) == targetCurve ? 1.0 : 0.0;
             initialized_ = true;
         }
 
@@ -150,6 +195,18 @@ public:
             if (targetNoiseGain <= 0.0 && noiseGain_ < 1.0e-9)
                 noiseGain_ = 0.0;
             const auto noise = lastNoise_ * noiseGain_;
+
+            // Store histories in normalized units: divide out drive inside the write stage,
+            // so drive automation cannot rescale a long existing tail. The D and 1/D
+            // cancel in the small-signal loop gain; saturation slope never exceeds one.
+            smooth(saturationBlend_, targetSaturation);
+            smooth(saturationDrive_, targetDrive);
+            smooth(saturationCeiling_, targetCeiling);
+            smooth(saturationKnee_, targetKnee);
+            for (std::size_t curve = 0; curve < saturationCurves_.size(); ++curve)
+                smooth(saturationCurves_[curve], int(curve) == targetCurve ? 1.0 : 0.0);
+            const auto effectiveDrive = 1.0 + saturationBlend_ * (saturationDrive_ - 1.0);
+            const auto inverseDrive = 1.0 / effectiveDrive;
 
             for (std::size_t v = 0; v < voices_.size(); ++v)
             {
@@ -179,8 +236,22 @@ public:
                     state.lowpass = zap((1.0 - dampingPole) * delayed + dampingPole * state.lowpass);
                     const auto input = std::isfinite(dry[std::size_t(channel)])
                         ? double(dry[std::size_t(channel)]) + noise : noise;
-                    state.buffer[position_] = float(zap(excitation * input
-                        + feedbackSaturation(feedback * state.lowpass)));
+                    const auto injection = excitation * input;
+                    const auto feedbackValue = feedback * state.lowpass;
+                    const auto legacyWrite = injection + feedbackSaturation(feedbackValue);
+                    auto write = legacyWrite;
+                    if (saturationBlend_ > 0.0)
+                    {
+                        double saturatedWrite = 0.0;
+                        for (std::size_t curve = 0; curve < saturationCurves_.size(); ++curve)
+                            if (saturationCurves_[curve] > 0.0)
+                                saturatedWrite += saturationCurves_[curve] * intermediateSaturation(
+                                    effectiveDrive * (injection + feedbackValue), int(curve),
+                                    saturationCeiling_, saturationKnee_) * inverseDrive;
+                        write = saturationBlend_ >= 1.0 ? saturatedWrite
+                            : (1.0 - saturationBlend_) * legacyWrite + saturationBlend_ * saturatedWrite;
+                    }
+                    state.buffer[position_] = float(zap(write));
 
                     // Stereo balance attenuates the opposite channel without crossfeed.
                     // Center is unity; mono processing deliberately ignores every pan setting.
@@ -288,6 +359,11 @@ private:
     double normalization_ = 1.0;
     double noiseGain_ = 0.0;
     double lastNoise_ = 0.0;
+    double saturationBlend_ = 0.0;
+    double saturationDrive_ = 1.0;
+    double saturationCeiling_ = 1.0;
+    double saturationKnee_ = 0.5;
+    std::array<double, 3> saturationCurves_ {{1.0, 0.0, 0.0}};
     bool prepared_ = false;
     bool initialized_ = false;
 };
